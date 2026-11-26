@@ -26,19 +26,19 @@ class BaseKinematics:
         self.printer = config.get_printer()
         self.gcode = self.printer.lookup_object('gcode')
         self.motion_axes = {}
-        self.printer.register_event_handler(
-            "klippy:connect", lambda: self._handle_connect(config))
+        self.printer.register_event_handler("klippy:connect",
+                                            self._handle_connect)
         self._init_axes(config, sync)
 
-    def _handle_connect(self, config):
+    def _handle_connect(self):
         self.toolhead = self.printer.lookup_object('toolhead')
         self.toolhead_kin = self.toolhead.get_kinematics()
-        self._init_axes_steppers(config)
+        self._init_axes_steppers()
 
     def _init_axes(self, config, sync):
         raise NotImplementedError("Internal error in motors_sync")
 
-    def _init_axes_steppers(self, config):
+    def _init_axes_steppers(self):
         raise NotImplementedError("Internal error in motors_sync")
 
     def get_motion_axes(self):
@@ -202,12 +202,12 @@ class CartesianKinematics(BaseKinematics):
             {ax: MotionAxis(config, sync, ax, axes, ph_offs.get(ax),
                 'stepper_' + ax, sync_pos, False) for ax in axes})
 
-    def _init_axes_steppers(self, config):
+    def _init_axes_steppers(self):
         for axis in self.motion_axes.values():
             belt_steppers = [s for s in self.toolhead_kin.get_steppers()
                              if 'stepper_' + axis.name in s.get_name()]
             if len(belt_steppers) not in (2,):
-                raise config.error(
+                raise self.printer.config_error(
                     f"motors_sync: Not supported "
                     f"'{len(belt_steppers)}' count of motors")
             axis.add_steppers(belt_steppers[0], [belt_steppers[1]],
@@ -262,13 +262,13 @@ class CoreXYKinematics(BaseKinematics):
                 'max_step_size', 'axes_steps_diff']
         self.check_common_attr(config, self.motion_axes.values(), attr)
 
-    def _init_axes_steppers(self, config):
+    def _init_axes_steppers(self):
         axes_alloc_steppers = []
         for axis in self.motion_axes.values():
             belt_steppers = [s for s in self.toolhead_kin.get_steppers()
                              if 'stepper_' + axis.name in s.get_name()]
             if len(belt_steppers) not in (2,):
-                raise config.error(
+                raise self.printer.config_error(
                     f"motors_sync: Not supported "
                     f"'{len(belt_steppers)}' count of motors")
             axes_alloc_steppers.append([axis, belt_steppers])
