@@ -377,6 +377,7 @@ class StepperManualMove:
         self.trapq = self.motion_queuing.allocate_trapq()
         self.trapq_append = self.motion_queuing.lookup_trapq_append()
         self.stepper_kins = []
+        self.stepper_slope_kins = []
         self.note_steppers_count(1)
         printer.register_event_handler("klippy:connect",
                                        self._handle_connect)
@@ -391,12 +392,14 @@ class StepperManualMove:
         for i in range(count - len(self.stepper_kins)):
             self.stepper_kins.append(ffi_main.gc(
                 ffi_lib.cartesian_stepper_alloc(b'x'), ffi_lib.free))
+            self.stepper_slope_kins.append(ffi_main.gc(
+                ffi_lib.cartesian_stepper_alloc(b'y'), ffi_lib.free))
 
-    def _set_new_stepper_kins(self, mcu_steppers):
+    def _set_new_stepper_kins(self, mcu_steppers, stepper_kins):
         prev_stepper_kins = {}
         for i, mcu_st in enumerate(mcu_steppers):
             prev_stepper_kins[mcu_st] = \
-                mcu_st.set_stepper_kinematics(self.stepper_kins[i])
+                mcu_st.set_stepper_kinematics(stepper_kins[i])
             mcu_st.set_trapq(self.trapq)
             mcu_st.set_position((0., 0., 0.))
         return prev_stepper_kins
@@ -407,9 +410,21 @@ class StepperManualMove:
             mcu_stepper.set_stepper_kinematics(kin)
             mcu_stepper.set_trapq(trapq)
 
+    def _finish_manual_move(self, prev_stepper_kins, start_ptime, ptime):
+        mcu_steppers = list(prev_stepper_kins)
+        if hasattr(mcu_steppers[0], 'generate_steps'):
+            for mcu_stepper in mcu_steppers:
+                mcu_stepper.generate_steps(ptime)
+        self.motion_queuing.note_mcu_movequeue_activity(ptime)
+        self.toolhead.dwell(ptime - start_ptime)
+        self.toolhead.flush_step_generation()
+        self._set_old_stepper_kins(prev_stepper_kins)
+        self.motion_queuing.wipe_trapq(self.trapq)
+
     def manual_move(self, mcu_steppers, moves):
         self.toolhead.flush_step_generation()
-        prev_stepper_kins = self._set_new_stepper_kins(mcu_steppers)
+        prev_stepper_kins = \
+            self._set_new_stepper_kins(mcu_steppers, self.stepper_kins)
         ptime = start_ptime = self.toolhead.get_last_move_time()
         last_pos = 0.0
         for move in moves:
@@ -422,14 +437,35 @@ class StepperManualMove:
                 0., 0., axis_r, 0., 0., 0., cruise_v, self.travel_accel)
             ptime = ptime + accel_t + cruise_t + accel_t
             last_pos += move
-        if hasattr(mcu_steppers[0], 'generate_steps'):
-            for mcu_stepper in mcu_steppers:
-                mcu_stepper.generate_steps(ptime)
-        self.motion_queuing.note_mcu_movequeue_activity(ptime)
-        self.toolhead.dwell(ptime - start_ptime)
+        self._finish_manual_move(prev_stepper_kins, start_ptime, ptime)
+
+    def manual_slope_move(self, mcu_steppers, slope_steppers, moves,
+                          skip_cruise_dist, slope_dist):
         self.toolhead.flush_step_generation()
-        self._set_old_stepper_kins(prev_stepper_kins)
-        self.motion_queuing.wipe_trapq(self.trapq)
+        prev_stepper_kins = \
+            self._set_new_stepper_kins(mcu_steppers, self.stepper_kins) | \
+            self._set_new_stepper_kins(slope_steppers,self.stepper_slope_kins)
+        ptime = start_ptime = self.toolhead.get_last_move_time()
+        pos_x = pos_y = 0.
+        for move in moves:
+            axis_r, accel_t, cruise_t, cruise_v = self.calc_move_time(
+                move, self.travel_speed, self.travel_accel)
+            skip_cruise_t = skip_cruise_dist / cruise_v
+            cruise_t = cruise_t - 2. * skip_cruise_t
+            if cruise_t <= 0.:
+                raise self.printer.command_error('Move is too short for slope')
+            slope = 1. + slope_dist / (cruise_v * cruise_t)
+            for acc_t, cr_t, dec_t, ratio in ((accel_t, skip_cruise_t, 0., 1.),
+                                              (0., cruise_t, 0., slope),
+                                              (0., skip_cruise_t, accel_t, 1.)):
+                self.trapq_append(
+                    self.trapq, ptime, acc_t, cr_t, dec_t, pos_x, pos_y, 0.,
+                    axis_r, axis_r*ratio, 0., 0., cruise_v, self.travel_accel)
+                dist = cruise_v * (.5 * acc_t + cr_t + .5 * dec_t)
+                pos_x += axis_r * dist
+                pos_y += axis_r * ratio * dist
+                ptime += acc_t + cr_t + dec_t
+        self._finish_manual_move(prev_stepper_kins, start_ptime, ptime)
 
 
 # MCU_stepper manual enable through PrinterStepperEnable
