@@ -3,7 +3,7 @@
 # Copyright (C) 2024-2026  Maksim Bolgov <maksim8024@gmail.com>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import os, logging, itertools, csv, ast, importlib.util
+import os, logging, itertools, csv, ast, bisect, importlib.util
 import threading, multiprocessing
 from datetime import datetime
 import numpy as np
@@ -1555,6 +1555,7 @@ class MotorsSync:
         self.gcode.register_command('SYNC_MOTORS_CALIBRATE',
                                     self.cmd_SYNC_MOTORS_CALIBRATE,
                                     desc=self.cmd_SYNC_MOTORS_CALIBRATE_help)
+        StallGuardTest(self)
 
     cmd_SYNC_MOTORS_help = 'Start motors synchronization'
     def cmd_SYNC_MOTORS(self, gcmd):
@@ -1612,6 +1613,355 @@ class MotorsSync:
 
     def get_status(self, eventtime):
         return self.status.get_status(eventtime)
+
+
+class StallGuardTest:
+    def __init__(self, sync):
+        self.printer = sync.printer
+        self.gcode = sync.gcode
+        self.stepper_move = sync.stepper_move
+        self.kin_helper = sync.kin_helper
+        self.sg_dumps = []
+        self.sg_dump_stopped = [True]
+        self.gcode.register_command('SYNC_MOTORS_SG_LINEAR',
+                                    self.cmd_SYNC_MOTORS_SG_LINEAR)
+        self.gcode.register_command('SYNC_MOTORS_SG_DRIFT',
+                                    self.cmd_SYNC_MOTORS_SG_DRIFT)
+
+    def _start_sg_sampling(self, ax):
+        record_helpers = [
+            getattr(tmc.get_phase_offset.__self__, 'record_helper', None)
+            for tmc in ax.steppers['self_tmcs']]
+        if not all(hasattr(h, 'batch_bulk') for h in record_helpers):
+            raise self.gcode.error('TMC driver has no StallGuard dump')
+        stopped = self.sg_dump_stopped = [False]
+        self.sg_dumps = []
+        for helper in record_helpers:
+            bulk, samples = helper.batch_bulk, []
+            self.sg_dumps.append((bulk, bulk.batch_interval, samples))
+            bulk.batch_interval = .1
+            bulk.add_client(lambda msg, s=samples: s.extend(msg['data'])
+                            or not stopped[0])
+
+    def _stop_sg_sampling(self, t_end):
+        reactor = self.printer.get_reactor()
+        deadline = reactor.monotonic() + 2.
+        try:
+            while (t_end is not None and reactor.monotonic() < deadline
+                   and any(not s or s[-1][0] < t_end
+                           for *_, s in self.sg_dumps)):
+                reactor.pause(reactor.monotonic() + .1)
+        finally:
+            self.sg_dump_stopped[0] = True
+            for bulk, prev_interval, _ in self.sg_dumps:
+                bulk.batch_interval = prev_interval
+        dumps, self.sg_dumps = self.sg_dumps, []
+        return [samples for *_, samples in dumps]
+
+    def _shift_step_stepper(self, ax, msteps):
+        if msteps:
+            ax.actual_msteps += msteps
+            ax.stepper_move.manual_move(ax.steppers['step_steppers'],
+                                        [msteps * ax.move_d])
+            ax.toolhead.dwell(.1)
+
+    def _move_out_and_back(self, ax, dist, skip=0., drift=0.):
+        drift_steppers = ax.steppers['step_steppers']
+        steppers = [s for s in ax.steppers['self_steppers']
+                    if s not in drift_steppers]
+        t0 = ax.toolhead.get_last_move_time()
+        ax.stepper_move.manual_slope_move(steppers, drift_steppers,
+                                          [dist, -dist], skip, drift)
+        t1 = ax.toolhead.get_last_move_time()
+        ax.toolhead.dwell(.1)
+        return t0, t1
+
+    def _trimmed_mean(self, values, min_count):
+        if len(values) <= min_count:
+            return np.nan
+        values = np.sort(values)
+        cut = int(round(.2 * len(values)))
+        return values[cut:len(values) - cut].mean()
+
+    def _export_results(self, prefix, ax, meta, cols, rows, fig):
+        import matplotlib.ticker as ticker
+        names = [s.get_name() for s in ax.steppers['self_steppers']]
+        sgt = [next((t.fields.get_field(f) for f in ('sgthrs', 'sgt')
+                     if t.fields.lookup_register(f, None) is not None), None)
+               for t in ax.steppers['self_tmcs']]
+        meta = {'steppers': ', '.join(names),
+                'sg_thresh': ', '.join(f'{n}={v}' for n, v in zip(names, sgt)),
+                **meta, 'microsteps': ax.microsteps,
+                'step_dist_mm': ax.move_d}
+        path = os.path.expanduser(PLOT_PATH)
+        base = os.path.join(
+            path, f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}")
+        for plot in fig.axes:
+            plot.set_ylabel('StallGuard (sg_result)')
+            plot.xaxis.set_minor_locator(ticker.AutoMinorLocator())
+            plot.yaxis.set_minor_locator(ticker.AutoMinorLocator())
+            plot.grid(which='major', color='grey')
+            plot.grid(which='minor', color='lightgrey')
+            plot.legend(fontsize=8)
+        fig.suptitle(f"{os.path.basename(base)}\nspeed {meta['speed_mms']} "
+                     f"mm/s   sg_thresh {meta['sg_thresh']}", fontsize=11)
+        fig.tight_layout()
+        n = len(cols)
+        header = [*cols, 'time', *(f'sg_{s}' for s in names),
+                  *(f'cs_{s}' for s in names)]
+        try:
+            os.makedirs(path, exist_ok=True)
+            with open(base + '.csv', 'w', newline='') as f:
+                f.writelines(f"# {k}: {v}\n" for k, v in meta.items())
+                w = csv.writer(f)
+                w.writerow(header)
+                for r in sorted(rows, key=lambda r: (r[0], r[n + 1])):
+                    i, t, sg, cs = r[n:]
+                    vals = [''] * 4
+                    vals[i], vals[2 + i] = sg, cs
+                    w.writerow([*r[:n], round(t, 6), *vals])
+            fig.savefig(base + '.png', dpi=150)
+        except Exception as e:
+            raise self.gcode.error(f'Failed to export results\n{e}')
+        self.gcode.respond_info(f"motors_sync: logged {len(rows)} StallGuard "
+                                f"samples, results in\n{base}.png")
+
+    def _move_to_travel_start(self, ax, speed):
+        toolhead = ax.toolhead
+        kin = toolhead.get_kinematics()
+        status = toolhead.get_status(self.printer.get_reactor().monotonic())
+        positions = {s.get_name(): s.get_commanded_position()
+                     for s in kin.get_steppers()}
+        base = kin.calc_position(positions)
+        for s in ax.steppers['self_steppers']:
+            positions[s.get_name()] += 1.
+        direction = [p - b for p, b in zip(kin.calc_position(positions), base)]
+        curpos = toolhead.get_position()[:3]
+        t_min, t_max = -float('inf'), float('inf')
+        for i, d in enumerate(direction):
+            if abs(d) < 1e-9:
+                continue
+            if 'xyz'[i] not in status['homed_axes']:
+                raise self.gcode.error('Home the axes before the test')
+            ends = sorted(((status['axis_minimum'][i] + 1. - curpos[i]) / d,
+                           (status['axis_maximum'][i] - 1. - curpos[i]) / d))
+            t_min, t_max = max(t_min, ends[0]), min(t_max, ends[1])
+        newpos = [p + d * t_min for p, d in zip(curpos, direction)]
+        toolhead.manual_move(newpos, speed)
+        return t_max - t_min
+
+    def _process_linear_samples(self, windows, data):
+        starts = [w[3] for w in windows]
+        rows = []
+        for i, samples in enumerate(data):
+            for t, sg, cs in samples:
+                j = bisect.bisect_right(starts, t) - 1
+                if j < 0 or t > windows[j][4]:
+                    continue
+                p, offset, ramp, t0, t1 = windows[j]
+                leg = int(2. * t >= t0 + t1)
+                rows.append([p, offset, ramp, leg, i, t, sg, cs])
+        if not rows:
+            raise self.gcode.error('No StallGuard samples received')
+        r = np.array(rows, dtype=float)
+        curves = {}
+        for i in range(len(data)):
+            for leg in (0, 1):
+                sel = (r[:, 4] == i) & (r[:, 3] == leg)
+                curves[i, leg] = np.array(
+                    [self._trimmed_mean(r[sel & (r[:, 0] == w[0]), 6], 10)
+                     for w in windows])
+        return rows, curves
+
+    def _plot_linear(self, ax, windows, curves, dist):
+        from matplotlib.figure import Figure
+        names = [s.get_name() for s in ax.steppers['self_steppers']]
+        pass_ids = np.array([w[0] for w in windows])
+        offsets = np.array([w[1] for w in windows])
+        tick = offsets % 4 == 0
+        fig = Figure(figsize=(14, 10))
+        plots = fig.subplots(2, 2).flatten()
+        for (i, leg), sg in curves.items():
+            label = f"{names[i]} {('forward', 'backward')[leg]}"
+            plots[leg].plot(pass_ids, sg, label=label)
+            plots[2].plot(pass_ids, sg, label=label)
+            plots[3].plot(offsets[:dist], sg[:dist], label=f'{label} up')
+            plots[3].plot(offsets[dist:], sg[dist:], label=f'{label} down')
+        for plot, title in zip(plots, (
+                'Forward dataset', 'Backward dataset',
+                'Forward/Backward datasets', 'Up and down ramps')):
+            plot.set_title(title)
+            plot.set_xlabel('Offset (1/16 step)')
+        for plot in plots[:3]:
+            plot.set_xticks(pass_ids[tick])
+            plot.set_xticklabels(offsets[tick])
+        plots[1].invert_xaxis()
+        return fig
+
+    def cmd_SYNC_MOTORS_SG_LINEAR(self, gcmd):
+        speed = gcmd.get_float('SPEED', 200., above=0.)
+        dist = gcmd.get_int('DISTANCE', 32, minval=2)
+        old_speed = self.stepper_move.travel_speed
+        self.stepper_move.travel_speed = speed
+        self.stepper_move.note_steppers_count(2)
+        ax = self.kin_helper.get_motion_axes()['x']
+        ax.flush_motion_data()
+        scale = ax.microsteps // 16
+        travel = self._move_to_travel_start(ax, speed)
+        self._start_sg_sampling(ax)
+        windows = []
+        try:
+            self._shift_step_stepper(ax, -(dist // 2) * scale)
+            for ramp in (1, -1):
+                for _ in range(dist):
+                    windows.append([len(windows) + 1,
+                                    ax.actual_msteps // scale, ramp,
+                                    *self._move_out_and_back(ax, travel)])
+                    self._shift_step_stepper(ax, ramp * scale)
+            ax.toolhead.wait_moves()
+        finally:
+            self.stepper_move.travel_speed = old_speed
+            data = self._stop_sg_sampling(windows[-1][4] if windows else None)
+            self._shift_step_stepper(ax, -ax.actual_msteps)
+            ax.flush_motion_data()
+        rows, curves = self._process_linear_samples(windows, data)
+        fig = self._plot_linear(ax, windows, curves, dist)
+        self._export_results(
+            'stallguard', ax, {'speed_mms': speed, 'distance': dist,
+                               'travel_mm': round(travel, 3)},
+            ['pass', 'offset', 'ramp_dir', 'leg'], rows, fig)
+
+    def _process_drift_samples(self, windows, data, timing, dist, repeats):
+        acc_t, skip_t, zone_t = timing
+        lead_t = acc_t + skip_t
+        leg_t = 2. * lead_t + zone_t
+        pre = dist // 2
+        starts = [w[0] for w in windows]
+        rows = []
+        for i, samples in enumerate(data):
+            for t, sg, cs in samples:
+                rep = bisect.bisect_right(starts, t) - 1
+                if rep < 0 or t > windows[rep][1]:
+                    continue
+                tau = t - windows[rep][0]
+                leg = int(tau >= leg_t)
+                u = (tau - leg * leg_t - lead_t) / zone_t
+                if not 0. <= u <= 1.:
+                    continue
+                offset = round(dist * (1. - u if leg else u) - pre, 3)
+                rows.append([rep, leg, offset, i, t, sg, cs])
+        if not rows:
+            raise self.gcode.error('No StallGuard samples received')
+        r = np.array(rows, dtype=float)
+        edges = np.arange(-pre, dist - pre + 2, 2)
+        centers = edges[:-1] + 1.
+        bins = np.clip(np.digitize(r[:, 2], edges) - 1, 0, len(centers) - 1)
+        curves = {}
+        rising, falling = [], []
+        for i in range(len(data)):
+            for leg in (0, 1):
+                sel = (r[:, 3] == i) & (r[:, 1] == leg)
+                masks = [sel & (r[:, 0] == k) for k in range(repeats)]
+                lines = [np.array([self._trimmed_mean(r[m & (bins == b), 5], 3)
+                                   for b in range(len(centers))])
+                         for m in masks + [sel]]
+                edge_cut = lines[-1].copy()
+                edge_cut[[0, -1]] = np.nan
+                sg = lines[-1].copy()
+                sg[1:-1] = np.nanmean([edge_cut[:-2], edge_cut[1:-1],
+                                       edge_cut[2:]], axis=0)
+                curves[i, leg] = sg, lines[:-1]
+                half = len(sg) // 2
+                trend = np.nanmean(sg[half:-1]) - np.nanmean(sg[1:half])
+                (rising if trend > 0 else falling).append(sg)
+        center = None
+        if rising and falling:
+            up = np.nanmean(rising, axis=0)[1:-1]
+            diff = up - np.nanmean(falling, axis=0)[1:-1]
+            xs = centers[1:-1]
+            k = np.where(diff[:-1] * diff[1:] < 0)[0]
+            roots = xs[k] - diff[k] * (xs[k + 1] - xs[k]) / (diff[k + 1]
+                                                             - diff[k])
+            if len(roots):
+                cx = float(np.median(roots))
+                center = cx, float(np.interp(cx, xs, up))
+        return rows, edges, curves, center
+
+    def _plot_drift(self, ax, edges, curves, center, dist):
+        from matplotlib.figure import Figure
+        names = [s.get_name() for s in ax.steppers['self_steppers']]
+        centers = edges[:-1] + 1.
+        fig = Figure(figsize=(12, 7))
+        plot = fig.subplots()
+        inner = []
+        for (i, leg), (sg, rep_lines) in curves.items():
+            line, = plot.plot(centers, sg, lw=2, zorder=3,
+                              label=f"{names[i]} "
+                                    f"{('forward', 'backward')[leg]}")
+            for rep_sg in rep_lines if len(rep_lines) > 1 else []:
+                plot.plot(centers, rep_sg, color=line.get_color(),
+                          lw=.8, alpha=.25, zorder=2)
+            inner.extend(sg[1:-1])
+        title = f'Drift {dist}/16 step, average over 6/16 step'
+        if center is not None:
+            plot.axvline(center[0], color='grey', lw=.8, ls='--')
+            plot.plot(*center, 'ko', zorder=5)
+            title += f', center {center[0]:.2f}/16 step'
+        plot.set_title(title)
+        plot.axvline(0, color='black', lw=.8)
+        plot.set_xlim(edges[0], edges[-1])
+        plot.set_xticks(np.arange(edges[0], edges[-1] + 1, 4))
+        if np.isfinite(inner).any():
+            lo, hi = np.nanmin(inner), np.nanmax(inner)
+            pad = .1 * (hi - lo) or 1.
+            plot.set_ylim(lo - pad, hi + pad)
+        plot.set_xlabel('Offset between motors (1/16 step)')
+        return fig
+
+    def cmd_SYNC_MOTORS_SG_DRIFT(self, gcmd):
+        speed = gcmd.get_float('SPEED', 200., above=0.)
+        dist = gcmd.get_int('DISTANCE', 32, minval=2)
+        repeats = gcmd.get_int('REPEATS', 2, minval=1)
+        old_speed = self.stepper_move.travel_speed
+        self.stepper_move.travel_speed = speed
+        self.stepper_move.note_steppers_count(2)
+        ax = self.kin_helper.get_motion_axes()['x']
+        ax.flush_motion_data()
+        scale = ax.microsteps // 16
+        travel = self._move_to_travel_start(ax, speed)
+        _, acc_t, _, v = self.stepper_move.calc_move_time(
+            travel, speed, self.stepper_move.travel_accel)
+        skip = 8. * ax.move_d * ax.microsteps
+        zone_t = travel / v - acc_t - 2. * skip / v
+        if zone_t <= 0.:
+            raise self.gcode.error('Travel is too short for the test')
+        timing = acc_t, skip / v, zone_t
+        self._start_sg_sampling(ax)
+        windows = []
+        try:
+            self._shift_step_stepper(ax, -(dist // 2) * scale)
+            drift_mm = dist * scale * ax.move_d
+            windows = [self._move_out_and_back(ax, travel, skip, drift_mm)
+                       for _ in range(repeats)]
+            ax.toolhead.wait_moves()
+        finally:
+            self.stepper_move.travel_speed = old_speed
+            data = self._stop_sg_sampling(windows[-1][1] if windows else None)
+            self._shift_step_stepper(ax, -ax.actual_msteps)
+            ax.flush_motion_data()
+        rows, edges, curves, center = self._process_drift_samples(
+            windows, data, timing, dist, repeats)
+        if center is not None:
+            self.gcode.respond_info(f"motors_sync: StallGuard center "
+                                    f"{center[0]:.2f}/16 step")
+        fig = self._plot_drift(ax, edges, curves, center, dist)
+        self._export_results(
+            'stallguard_drift', ax,
+            {'drift_stepper': ax.steppers['step_steppers'][0].get_name(),
+             'speed_mms': speed, 'distance': dist, 'repeats': repeats,
+             'travel_mm': round(travel, 3),
+             'zone_mm': round(zone_t * v, 3)},
+            ['repeat', 'leg', 'offset'], rows, fig)
 
 
 # Performs virtual-axis step-to-deviation model calibration, which is
