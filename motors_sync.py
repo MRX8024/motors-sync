@@ -1683,6 +1683,24 @@ class StallGuardTest:
         cut = int(round(.2 * len(values)))
         return values[cut:len(values) - cut].mean()
 
+    def _run_in_thread(self, func):
+        result = []
+        def run():
+            try:
+                result.append((True, func()))
+            except BaseException as e:
+                result.append((False, e))
+        thread = threading.Thread(target=run)
+        thread.start()
+        reactor = self.printer.get_reactor()
+        while thread.is_alive():
+            reactor.pause(reactor.monotonic() + .1)
+        thread.join()
+        ok, value = result[0]
+        if not ok:
+            raise value
+        return value
+
     def _export_results(self, prefix, ax, meta, cols, rows, fig):
         import matplotlib.ticker as ticker
         names = [s.get_name() for s in ax.steppers['self_steppers']]
@@ -1723,8 +1741,8 @@ class StallGuardTest:
             fig.savefig(base + '.png', dpi=150)
         except Exception as e:
             raise self.gcode.error(f'Failed to export results\n{e}')
-        self.gcode.respond_info(f"motors_sync: logged {len(rows)} StallGuard "
-                                f"samples, results in\n{base}.png")
+        return (f"motors_sync: logged {len(rows)} StallGuard "
+                f"samples, results in\n{base}.png")
 
     def _move_to_travel_start(self, ax, speed, margin):
         toolhead = ax.toolhead
@@ -1828,12 +1846,14 @@ class StallGuardTest:
             data = self._stop_sg_sampling(windows[-1][4] if windows else None)
             self._shift_step_stepper(ax, -ax.actual_msteps)
             ax.flush_motion_data()
-        rows, curves = self._process_linear_samples(windows, data)
-        fig = self._plot_linear(ax, windows, curves, dist)
-        self._export_results(
-            'stallguard', ax, {'speed_mms': speed, 'distance': dist,
-                               'travel_mm': round(travel, 3)},
-            ['pass', 'offset', 'ramp_dir', 'leg'], rows, fig)
+        def process():
+            rows, curves = self._process_linear_samples(windows, data)
+            fig = self._plot_linear(ax, windows, curves, dist)
+            return self._export_results(
+                'stallguard', ax, {'speed_mms': speed, 'distance': dist,
+                                   'travel_mm': round(travel, 3)},
+                ['pass', 'offset', 'ramp_dir', 'leg'], rows, fig)
+        self.gcode.respond_info(self._run_in_thread(process))
 
     def _process_drift_samples(self, windows, data, timing, dist, repeats):
         acc_t, skip_t, zone_t = timing
@@ -1954,19 +1974,22 @@ class StallGuardTest:
             data = self._stop_sg_sampling(windows[-1][1] if windows else None)
             self._shift_step_stepper(ax, -ax.actual_msteps)
             ax.flush_motion_data()
-        rows, edges, curves, center = self._process_drift_samples(
-            windows, data, timing, dist, repeats)
+        def process():
+            rows, edges, curves, center = self._process_drift_samples(
+                windows, data, timing, dist, repeats)
+            fig = self._plot_drift(ax, edges, curves, center, dist)
+            return center, self._export_results(
+                'stallguard_drift', ax,
+                {'drift_stepper': ax.steppers['step_steppers'][0].get_name(),
+                 'speed_mms': speed, 'distance': dist, 'repeats': repeats,
+                 'travel_mm': round(travel, 3),
+                 'zone_mm': round(zone_t * v, 3)},
+                ['repeat', 'leg', 'offset'], rows, fig)
+        center, msg = self._run_in_thread(process)
         if center is not None:
             self.gcode.respond_info(f"motors_sync: StallGuard center "
                                     f"{center[0]:.2f}/16 step")
-        fig = self._plot_drift(ax, edges, curves, center, dist)
-        self._export_results(
-            'stallguard_drift', ax,
-            {'drift_stepper': ax.steppers['step_steppers'][0].get_name(),
-             'speed_mms': speed, 'distance': dist, 'repeats': repeats,
-             'travel_mm': round(travel, 3),
-             'zone_mm': round(zone_t * v, 3)},
-            ['repeat', 'leg', 'offset'], rows, fig)
+        self.gcode.respond_info(msg)
 
 
 # Performs virtual-axis step-to-deviation model calibration, which is
