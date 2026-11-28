@@ -1726,7 +1726,7 @@ class StallGuardTest:
         self.gcode.respond_info(f"motors_sync: logged {len(rows)} StallGuard "
                                 f"samples, results in\n{base}.png")
 
-    def _move_to_travel_start(self, ax, speed):
+    def _move_to_travel_start(self, ax, speed, margin):
         toolhead = ax.toolhead
         kin = toolhead.get_kinematics()
         status = toolhead.get_status(self.printer.get_reactor().monotonic())
@@ -1743,9 +1743,12 @@ class StallGuardTest:
                 continue
             if 'xyz'[i] not in status['homed_axes']:
                 raise self.gcode.error('Home the axes before the test')
-            ends = sorted(((status['axis_minimum'][i] + 1. - curpos[i]) / d,
-                           (status['axis_maximum'][i] - 1. - curpos[i]) / d))
+            lo = status['axis_minimum'][i] + margin - curpos[i]
+            hi = status['axis_maximum'][i] - margin - curpos[i]
+            ends = sorted((lo / d, hi / d))
             t_min, t_max = max(t_min, ends[0]), min(t_max, ends[1])
+        if t_max <= t_min:
+            raise self.gcode.error('MARGIN is too large for axis limits')
         newpos = [p + d * t_min for p, d in zip(curpos, direction)]
         toolhead.manual_move(newpos, speed)
         return t_max - t_min
@@ -1801,13 +1804,14 @@ class StallGuardTest:
     def cmd_SYNC_MOTORS_SG_LINEAR(self, gcmd):
         speed = gcmd.get_float('SPEED', 200., above=0.)
         dist = gcmd.get_int('DISTANCE', 32, minval=2)
+        margin = gcmd.get_float('MARGIN', 10., minval=0.)
         old_speed = self.stepper_move.travel_speed
         self.stepper_move.travel_speed = speed
         self.stepper_move.note_steppers_count(2)
         ax = self.kin_helper.get_motion_axes()['x']
         ax.flush_motion_data()
         scale = ax.microsteps // 16
-        travel = self._move_to_travel_start(ax, speed)
+        travel = self._move_to_travel_start(ax, speed, margin)
         self._start_sg_sampling(ax)
         windows = []
         try:
@@ -1922,13 +1926,14 @@ class StallGuardTest:
         speed = gcmd.get_float('SPEED', 200., above=0.)
         dist = gcmd.get_int('DISTANCE', 32, minval=2)
         repeats = gcmd.get_int('REPEATS', 2, minval=1)
+        margin = gcmd.get_float('MARGIN', 10., minval=0.)
         old_speed = self.stepper_move.travel_speed
         self.stepper_move.travel_speed = speed
         self.stepper_move.note_steppers_count(2)
         ax = self.kin_helper.get_motion_axes()['x']
         ax.flush_motion_data()
         scale = ax.microsteps // 16
-        travel = self._move_to_travel_start(ax, speed)
+        travel = self._move_to_travel_start(ax, speed, margin)
         _, acc_t, _, v = self.stepper_move.calc_move_time(
             travel, speed, self.stepper_move.travel_accel)
         skip = 8. * ax.move_d * ax.microsteps
