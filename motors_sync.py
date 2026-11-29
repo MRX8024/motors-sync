@@ -520,13 +520,10 @@ class BaseSensorHelper:
         self.dim_type = ''
         self.msg_helper = axis.msg_helper
         self.printer = axis.printer
-        self.gcode = self.printer.lookup_object('gcode')
         self.reactor = self.printer.get_reactor()
         self.chip_config = None
         self.is_finished = False
         self.samples = []
-        self.request_start_time = None
-        self.request_end_time = None
         self._run_on_connect(self._handle_connect)
         self._run_on_connect(self._init_chip_config)
 
@@ -549,8 +546,6 @@ class BaseSensorHelper:
     def flush_data(self):
         self.is_finished = False
         self.samples.clear()
-        self.request_start_time = None
-        self.request_end_time = None
 
     def _handle_batch(self, batch):
         if self.is_finished:
@@ -558,12 +553,6 @@ class BaseSensorHelper:
         samples = batch['data']
         self.samples.extend(samples)
         return True
-
-    def update_start_time(self):
-        self.request_start_time = self.toolhead.get_last_move_time()
-
-    def update_end_time(self):
-        self.request_end_time = self.toolhead.get_last_move_time()
 
     def start_measurements(self):
         self.flush_data()
@@ -573,28 +562,27 @@ class BaseSensorHelper:
         self.toolhead.wait_moves()
         self.is_finished = True
 
-    def _wait_samples(self):
+    def _wait_samples(self, end_ptime):
         now = self.reactor.monotonic()
         est_ptime = self.chip_config.mcu.estimated_print_time(now)
-        wait_limit = now + self.request_end_time - est_ptime + 1.
+        wait_limit = now + end_ptime - est_ptime + 1.
         while True:
             now = self.reactor.monotonic()
             self.reactor.pause(now + 0.010)
             if self.samples:
                 last_mcu_time = self.samples[-1][0]
-                if last_mcu_time >= self.request_end_time:
+                if last_mcu_time >= end_ptime:
                     return True
             if now > wait_limit:
-                raise self.gcode.error(
+                raise self.printer.command_error(
                     f"No data from '{self.chip_name}' sensor")
 
-    def _get_samples(self):
-        self._wait_samples()
+    def _get_samples(self, start_ptime, end_ptime):
+        self._wait_samples(end_ptime)
         raw_data = np.array(self.samples)
-        start_idx = np.searchsorted(raw_data[:, 0],
-                    self.request_start_time, side='left')
-        end_idx = np.searchsorted(raw_data[:, 0],
-                    self.request_end_time, side='right')
+        timestamps = raw_data[:, 0]
+        start_idx = np.searchsorted(timestamps, start_ptime, side='left')
+        end_idx = np.searchsorted(timestamps, end_ptime, side='right')
         return raw_data[start_idx:end_idx][:, 1:]
 
     def measure_deviation(self):
@@ -603,15 +591,16 @@ class BaseSensorHelper:
         self.flush_data()
         self.axis.toggle_main_stepper(1, (PIN_MIN_TIME,))
         self.axis.toggle_main_stepper(0, (PIN_MIN_TIME,))
-        self.update_start_time()
+        start_ptime = self.toolhead.get_last_move_time()
         self.axis.toggle_main_stepper(1)
-        self.update_end_time()
+        end_ptime = self.toolhead.get_last_move_time()
         self.axis.buzz_move(5)
-        dev = self.calc_deviation()
-        self.axis.update_log(dev)
-        return dev
+        samples = self._get_samples(start_ptime, end_ptime)
+        deviation = self.calc_deviation(samples)
+        self.axis.update_log(deviation)
+        return deviation
 
-    def calc_deviation(self):
+    def calc_deviation(self, samples):
         raise NotImplementedError("Internal error in motors_sync")
 
     def detect_move_dir(self):
@@ -684,9 +673,8 @@ class AccelHelper(BaseSensorHelper):
             # smooth out the already barely noticeable peaks.
             self.chip_filter = lambda data: data
 
-    def calc_deviation(self):
+    def calc_deviation(self, vects):
         # Calculate impact magnitude
-        vects = self._get_samples()
         vects_len = vects.shape[0]
         # Kalman filter may distort the first values, or in some
         # cases there may be residual values of toolhead inertia.
@@ -814,24 +802,20 @@ class EncoderHelper(BaseSensorHelper):
                     f"be on another stepper in axis steppers: "
                     f"'{', '.join(axis_steppers)}")
 
-    def _normalize_encoder_pos(self, pos):
-        angle = (1 << 16) / pos
-        length = self.axis.rd / angle
-        return angle, length
-
-    def calc_deviation(self):
+    def calc_deviation(self, samples):
         # Calculate impact position on encoder in µm
-        positions = self._get_samples()[:, 0]
+        positions = samples[:, 0]
         poss_len = positions.shape[0]
         static_zone = range(poss_len // 5, poss_len // 3)
         # Calculate static position
         static = np.mean(positions[static_zone])
-        # Return avg of 5 max positions with deduction static
+        # Calc avg of 5 max positions with deduction static
         deviations = positions - static
         top_dev_ids = np.argsort(np.abs(deviations))[-5:]
         deviation = np.mean(deviations[top_dev_ids])
-        dev_norm = self._normalize_encoder_pos(deviation)
-        deviation = np.around(dev_norm[1] * self.UNITS_SCALE, 2)
+        # Normalize encoder raw position to belt travel in mm
+        dev_norm = self.axis.rd * deviation / (1 << 16)
+        deviation = np.around(dev_norm * self.UNITS_SCALE, 2)
         abs_deviation = abs(deviation)
         self.last_raw_deviation = deviation
         return abs_deviation
