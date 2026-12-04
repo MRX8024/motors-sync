@@ -388,9 +388,14 @@ class StepperManualMove:
 
     def note_steppers_count(self, count):
         ffi_main, ffi_lib = chelper.get_ffi()
+        cart_alloc = ffi_lib.cartesian_stepper_alloc
+        args = (1., 0., 0.)
+        if ffi_main.typeof(cart_alloc).args[0].cname == 'char':
+            # Klipper master version before PR#7442
+            args = (b'x',)
         for i in range(count - len(self.stepper_kins)):
-            self.stepper_kins.append(ffi_main.gc(
-                ffi_lib.cartesian_stepper_alloc(b'x'), ffi_lib.free))
+            cart_sk = ffi_main.gc(cart_alloc(*args), ffi_lib.free)
+            self.stepper_kins.append(cart_sk)
 
     def _set_new_stepper_kins(self, mcu_steppers):
         prev_stepper_kins = {}
@@ -859,6 +864,7 @@ class FanController:
     def _set_fan_speed(self, value):
         now = self.printer.get_reactor().monotonic()
         print_time = self.fan.fan.get_mcu().estimated_print_time(now)
+        # Klipper master PR#6695 changes in args order
         self.fan.fan.set_speed(value=value,
             print_time=print_time + PIN_MIN_TIME)
 
